@@ -241,6 +241,55 @@ jobs:
         clean: ${{ contains(github.event.action, 'nocache') }}
         prefix: ${{ github.workspace }}/openwrt
 
+    # net-snmp 5.9.1 的 agent/mibgroup/ieee802dot11.c 用的是 wireless-tools
+    # 时代的写法，GCC 14 下编不过（-Wincompatible-pointer-types 已从警告变错误，
+    # 降级成警告后该文件仍有其它问题）。这个 MIB 模块在 mac80211 上本来就没有意义，
+    # 直接从 SNMP_MIB_MODULES_INCLUDED 里摘掉，不编这个文件。
+    #
+    # 必须放在 Cache 之后，原因有两条：
+    #   1) 保证改动一定落到当前工作区，不受 diy.sh 是否同步的影响；
+    #   2) 改 Makefile 不会进入 configure 参数摘要，OpenWrt 不会因此重新
+    #      configure，所以要主动清掉缓存里可能残留的 .configured
+    - name: Patch net-snmp (drop ieee802dot11)
+      run: |
+        cd openwrt
+        ok=0
+        for f in package/feeds/kiddin9/net-snmp-ssl/Makefile feeds/kiddin9/net-snmp-ssl/Makefile; do
+          [ -f "$f" ] || continue
+          ok=1
+          # 1) 从包含列表里删掉 ieee802dot11（该行形如 "\tieee802dot11 \"）
+          #    匹配必须限定「行首空白 + 模块名」，否则会误删下面追加的排除行
+          if grep -qE '^[[:space:]]+ieee802dot11' "$f"; then
+            sed -i -E '/^[[:space:]]+ieee802dot11/d' "$f"
+            echo "已移除 ieee802dot11 MIB 模块: $f"
+          else
+            echo "ieee802dot11 已不在包含列表中: $f"
+          fi
+          if grep -qE '^[[:space:]]+ieee802dot11' "$f"; then
+            echo "::error::$f 中 ieee802dot11 移除失败"
+            exit 1
+          fi
+          # 1b) 双保险：同时放进排除列表。--with-mib-modules 是追加语义，
+          #     若该模块属于 net-snmp 默认集合，光删包含列表不够
+          if ! grep -q '^SNMP_MIB_MODULES_EXCLUDED += ieee802dot11' "$f"; then
+            echo 'SNMP_MIB_MODULES_EXCLUDED += ieee802dot11' >> "$f"
+            echo "已加入排除列表: $f"
+          fi
+          # 2) 保险：把 GCC 14 升级为错误的这条降回警告，覆盖 net-snmp 其它文件
+          if ! grep -q 'Wno-error=incompatible-pointer-types' "$f"; then
+            sed -i 's|^TARGET_CFLAGS += \$(FPIC)$|TARGET_CFLAGS += $(FPIC) -Wno-error=incompatible-pointer-types|' "$f"
+          fi
+          grep -n 'TARGET_CFLAGS' "$f"
+        done
+        if [ "$ok" -ne 1 ]; then
+          echo "::error::没找到 net-snmp-ssl 的 Makefile，无法应用补丁"
+          ls -d feeds/kiddin9/net-snmp* package/feeds/kiddin9/net-snmp* 2>/dev/null || true
+          exit 1
+        fi
+        rm -rf build_dir/target-*/net-snmp-5.9.1
+        rm -f staging_dir/target-*/stamp/.net-snmp* staging_dir/target-*/stamp/.libnetsnmp*
+        echo "net-snmp 编译模块已更新，构建状态已清理，将重新 configure"
+
     # 只允许 CR660X：Defconfig 之后立刻校验，选错则立即失败，避免误编上百个设备
     - name: Verify target (Xiaomi CR660X only)
       run: |
@@ -328,7 +377,7 @@ jobs:
           exit 1
         fi
 
-        # 2) 打隧道：有 NGROK_AUTHTOKEN 走 ngrok，否则退回免注册的 bore.pub
+        # 2) 打隧道：有 NGROK_AUTHTOKEN 走 ngrok，否则用免注册的 pinggy
         HOST=""
         PORT=""
         if [ -n "${NGROK_AUTHTOKEN}" ]; then
@@ -346,31 +395,38 @@ jobs:
               HOST="${URL#tcp://}"; HOST="${HOST%%:*}"; PORT="${URL##*:}"
             fi
           else
-            echo "::warning::ngrok 下载失败，改用 bore.pub"
+            echo "::warning::ngrok 下载失败，改用 pinggy"
           fi
         fi
 
+        # 回退：pinggy 免注册 TCP 隧道，走 443 端口，能穿防火墙
         if [ -z "$PORT" ]; then
-          echo "隧道：bore.pub"
-          BURL="$(curl -fsSL https://api.github.com/repos/ekzhang/bore/releases/latest | grep -oE 'https://[^"]+x86_64-unknown-linux-musl\.tar\.gz' | head -1)"
-          if [ -n "$BURL" ] && curl -fsSL "$BURL" -o /tmp/bore.tar.gz && tar -xzf /tmp/bore.tar.gz -C /tmp; then
-            nohup /tmp/bore local 22 --to bore.pub >/tmp/bore.log 2>&1 &
-            for _ in $(seq 1 40); do
-              ADDR="$(grep -oE 'bore\.pub:[0-9]+' /tmp/bore.log 2>/dev/null | head -1)"
-              if [ -n "$ADDR" ]; then break; fi
-              sleep 1
-            done
-            if [ -n "${ADDR:-}" ]; then
-              HOST="${ADDR%%:*}"; PORT="${ADDR##*:}"
-            fi
+          echo "隧道：pinggy（免注册，443 端口）"
+          rm -f /tmp/pg_key /tmp/pg_key.pub /tmp/pinggy.log
+          ssh-keygen -t ed25519 -N '' -f /tmp/pg_key -q >/dev/null 2>&1
+          nohup ssh -T -p 443 \
+            -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null \
+            -o BatchMode=yes \
+            -o ServerAliveInterval=30 \
+            -i /tmp/pg_key \
+            -R0:localhost:22 tcp@free.pinggy.io >/tmp/pinggy.log 2>&1 &
+          for _ in $(seq 1 40); do
+            PURL="$(grep -oE 'tcp://[^ ]+' /tmp/pinggy.log 2>/dev/null | head -1)"
+            if [ -n "$PURL" ]; then break; fi
+            sleep 1
+          done
+          if [ -n "${PURL:-}" ]; then
+            HOST="${PURL#tcp://}"; HOST="${HOST%%:*}"; PORT="${PURL##*:}"
           else
-            echo "::warning::bore 下载失败"
+            echo "::warning::pinggy 没有返回地址"
+            tail -n 10 /tmp/pinggy.log 2>/dev/null
           fi
         fi
 
         if [ -z "$PORT" ]; then
           echo "::error::SSH 隧道建立失败"
-          tail -n 30 /tmp/ngrok.log /tmp/bore.log 2>/dev/null
+          tail -n 30 /tmp/ngrok.log /tmp/pinggy.log 2>/dev/null
           exit 1
         fi
 
@@ -404,8 +460,8 @@ jobs:
 
         # 4) 收尾
         pkill -f 'ngrok tcp' 2>/dev/null
-        pkill -f 'bore local' 2>/dev/null
-        rm -f /tmp/continue
+        pkill -f 'tcp@free.pinggy.io' 2>/dev/null
+        rm -f /tmp/continue /tmp/pg_key /tmp/pg_key.pub
 
     - name: Compile the firmware
       id: compile
@@ -499,7 +555,7 @@ jobs:
           exit 1
         fi
 
-        # 2) 打隧道：有 NGROK_AUTHTOKEN 走 ngrok，否则退回免注册的 bore.pub
+        # 2) 打隧道：有 NGROK_AUTHTOKEN 走 ngrok，否则用免注册的 pinggy
         HOST=""
         PORT=""
         if [ -n "${NGROK_AUTHTOKEN}" ]; then
@@ -517,31 +573,38 @@ jobs:
               HOST="${URL#tcp://}"; HOST="${HOST%%:*}"; PORT="${URL##*:}"
             fi
           else
-            echo "::warning::ngrok 下载失败，改用 bore.pub"
+            echo "::warning::ngrok 下载失败，改用 pinggy"
           fi
         fi
 
+        # 回退：pinggy 免注册 TCP 隧道，走 443 端口，能穿防火墙
         if [ -z "$PORT" ]; then
-          echo "隧道：bore.pub"
-          BURL="$(curl -fsSL https://api.github.com/repos/ekzhang/bore/releases/latest | grep -oE 'https://[^"]+x86_64-unknown-linux-musl\.tar\.gz' | head -1)"
-          if [ -n "$BURL" ] && curl -fsSL "$BURL" -o /tmp/bore.tar.gz && tar -xzf /tmp/bore.tar.gz -C /tmp; then
-            nohup /tmp/bore local 22 --to bore.pub >/tmp/bore.log 2>&1 &
-            for _ in $(seq 1 40); do
-              ADDR="$(grep -oE 'bore\.pub:[0-9]+' /tmp/bore.log 2>/dev/null | head -1)"
-              if [ -n "$ADDR" ]; then break; fi
-              sleep 1
-            done
-            if [ -n "${ADDR:-}" ]; then
-              HOST="${ADDR%%:*}"; PORT="${ADDR##*:}"
-            fi
+          echo "隧道：pinggy（免注册，443 端口）"
+          rm -f /tmp/pg_key /tmp/pg_key.pub /tmp/pinggy.log
+          ssh-keygen -t ed25519 -N '' -f /tmp/pg_key -q >/dev/null 2>&1
+          nohup ssh -T -p 443 \
+            -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null \
+            -o BatchMode=yes \
+            -o ServerAliveInterval=30 \
+            -i /tmp/pg_key \
+            -R0:localhost:22 tcp@free.pinggy.io >/tmp/pinggy.log 2>&1 &
+          for _ in $(seq 1 40); do
+            PURL="$(grep -oE 'tcp://[^ ]+' /tmp/pinggy.log 2>/dev/null | head -1)"
+            if [ -n "$PURL" ]; then break; fi
+            sleep 1
+          done
+          if [ -n "${PURL:-}" ]; then
+            HOST="${PURL#tcp://}"; HOST="${HOST%%:*}"; PORT="${PURL##*:}"
           else
-            echo "::warning::bore 下载失败"
+            echo "::warning::pinggy 没有返回地址"
+            tail -n 10 /tmp/pinggy.log 2>/dev/null
           fi
         fi
 
         if [ -z "$PORT" ]; then
           echo "::error::SSH 隧道建立失败"
-          tail -n 30 /tmp/ngrok.log /tmp/bore.log 2>/dev/null
+          tail -n 30 /tmp/ngrok.log /tmp/pinggy.log 2>/dev/null
           exit 1
         fi
 
@@ -575,8 +638,8 @@ jobs:
 
         # 4) 收尾
         pkill -f 'ngrok tcp' 2>/dev/null
-        pkill -f 'bore local' 2>/dev/null
-        rm -f /tmp/continue
+        pkill -f 'tcp@free.pinggy.io' 2>/dev/null
+        rm -f /tmp/continue /tmp/pg_key /tmp/pg_key.pub
 
     - name: Deploy imagebuilder to server
       uses: easingthemes/ssh-deploy@main
